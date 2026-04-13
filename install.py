@@ -58,6 +58,13 @@ def main():
     dst = install_dir / "claude_code_spinner.py"
     shutil.copy2(src, dst)
 
+    commands_dir = claude_dir / "commands"
+    commands_dir.mkdir(parents=True, exist_ok=True)
+    cmd_src = Path(__file__).parent / "spinner.md"
+    cmd_dst = commands_dir / "spinner.md"
+    if cmd_src.exists():
+        shutil.copy2(cmd_src, cmd_dst)
+
     if settings_path.exists():
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         shutil.copy2(settings_path, settings_path.with_suffix(f".{ts}.bak"))
@@ -101,7 +108,7 @@ def main():
     if not config_path.exists():
         config_path.write_text(json.dumps({
             "spinner": "auto",
-            "theme": "retro",
+            "theme": "sprite",
             "position": "top-right",
             "margin_row": 1,
             "margin_col": 2,
@@ -109,9 +116,10 @@ def main():
             "max_height_ratio": 0.33,
             "color": "1;36",
             "idle_clear": True,
+            "debug": False,
             "statusline": {
                 "enabled": False,
-                "spinner": "crt_bar",
+                "spinner": "variation_2",
                 "label": "CRT",
                 "show_model": True,
                 "show_git": True,
@@ -123,11 +131,17 @@ def main():
     print(f"\n  Installed: {dst}")
     print(f"  Config:    {config_path}")
     print(f"  Settings:  {settings_path}")
+    if cmd_src.exists():
+        print(f"  Command:   {cmd_dst}  (/spinner)")
     print(f"\n  Restart Claude Code to activate.\n")
-    print(f"  Commands:")
+    print(f"  Slash commands (after restart):")
+    print(f"    /spinner status")
+    print(f"    /spinner enable")
+    print(f"    /spinner disable")
+    print(f"\n  CLI commands:")
     print(f'    {python} "{script}" list')
-    print(f'    {python} "{script}" preview mainframe --duration 8')
-    print(f'    {python} "{script}" preview oscilloscope')
+    print(f'    {python} "{script}" preview variation_1 --duration 8')
+    print(f'    {python} "{script}" preview variation_3')
     print()
 
 

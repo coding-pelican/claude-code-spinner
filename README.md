@@ -9,7 +9,7 @@ Windows, Linux, macOS 지원. Python 3.8+.
 ## 동작 원리
 
 1. **Hook** — `UserPromptSubmit` 이벤트에서 overlay 데몬을 fork하여 백그라운드 실행
-2. **Overlay 데몬** — `/dev/tty`를 열고, 터미널 크기를 감지하여 NxM 스피너를 지정 위치에 프레임 단위로 렌더링
+2. **Overlay 데몬** — TTY를 직접 열고(기본 `/dev/tty`, tmux 환경에서는 pane TTY fallback), 터미널 크기를 감지하여 NxM 스피너를 지정 위치에 프레임 단위로 렌더링
 3. **Hook** — `Stop`/`SessionEnd` 이벤트에서 데몬에 SIGTERM을 보내 clean exit (영역 클리어 후 종료)
 
 SIGWINCH 수신 시 터미널 크기를 재측정하고, `auto` 모드에서는 스피너를 동적으로 리사이징합니다.
@@ -20,29 +20,16 @@ SIGWINCH 수신 시 터미널 크기를 재측정하고, `auto` 모드에서는 
 python3 claude_code_spinner.py list
 ```
 
-| 크기 | 바리에이션 |
-|------|-----------|
-| 1x1 | `line` `dot_braille` `quarter` `circle` `star` `moon` `arrow` `toggle` |
-| 1xN | `crt_bar` `bounce` `pulse` `wave` `fill` `snake` `dot_trail` `meter` `equalizer_1l` |
-| 3x3 | `clock` `orbit` `scan_v` `radar` `diamond` `rotate_box` |
-| 5x3 | `monitor` `equalizer` `waveform` `cassette` `terminal` |
-| 7x5 | `retro_tv` `globe` `crt_boot` `matrix` |
-| 9x3 | `scope` `tape` |
-| 11x5 | `oscilloscope` `big_radar` |
-| 13x7 | `mainframe` |
+현재는 `sprite.txt`의 4개 바리에이션만 하드코딩으로 지원합니다.
 
-## 테마 (자동 크기 선택)
+- `variation_1`
+- `variation_2`
+- `variation_3`
+- `variation_4`
 
-`"spinner": "auto"` 설정 시 터미널 크기에 맞춰 테마 내에서 가장 큰 스피너를 자동 선택합니다.
+기존 대형 스피너/테마 카탈로그는 아카이브 파일로 분리했습니다.
 
-| 테마 | 프로그레션 |
-|------|-----------|
-| `retro` | line → crt_bar → monitor → crt_boot → mainframe |
-| `digital` | dot_braille → pulse → orbit → scope → oscilloscope |
-| `minimal` | circle → bounce → clock → terminal |
-| `wave` | star → wave → equalizer → scope → oscilloscope |
-| `matrix` | dot_braille → dot_trail → scan_v → matrix |
-| `radar` | arrow → meter → radar → big_radar |
+- `release/archive/claude_code_spinner_legacy_catalog.py`
 
 ## 설치
 
@@ -51,10 +38,28 @@ python3 claude_code_spinner.py list
 python3 install.py
 
 # Windows PowerShell
-.\install.ps1
+python .\install.py
 ```
 
 설치 후 Claude Code 재시작.
+
+## 활성화 / 비활성화
+
+설치 후 Claude Code 세션 내에서 slash command로 토글할 수 있습니다:
+
+```
+/spinner status    # 현재 상태 확인
+/spinner enable    # 스피너 활성화 (hooks 등록)
+/spinner disable   # 스피너 비활성화 (hooks 제거)
+```
+
+CLI에서 직접 실행도 가능합니다:
+
+```bash
+python3 ~/.claude/claude-code-spinner/claude_code_spinner.py enable
+python3 ~/.claude/claude-code-spinner/claude_code_spinner.py disable
+python3 ~/.claude/claude-code-spinner/claude_code_spinner.py status
+```
 
 ## 설정
 
@@ -63,19 +68,20 @@ python3 install.py
 ```json
 {
   "spinner": "auto",
-  "theme": "retro",
+  "theme": "sprite",
   "position": "top-right",
   "margin_row": 1,
   "margin_col": 2,
   "max_width_ratio": 0.25,
   "max_height_ratio": 0.33,
-  "color": "1;36"
+  "color": "1;36",
+  "debug": false
 }
 ```
 
 ### spinner
 
-스피너 이름을 직접 지정하거나 `"auto"`로 테마 기반 자동 선택.
+스피너 이름(`variation_1` ~ `variation_4`)을 직접 지정하거나 `"auto"`로 크기에 맞는 바리에이션 자동 선택.
 
 ### position
 
@@ -92,3 +98,15 @@ ANSI 색상 코드. `"1;36"` = bold cyan, `"1;32"` = bold green, `"38;5;214"` = 
 ### statusline
 
 `"enabled": true`로 설정하면 overlay와 별도로 statusLine 렌더러도 활성화합니다. statusLine은 1행짜리 인라인 스피너를 Claude Code 하단 상태줄에 표시합니다.
+
+## tmux 환경
+
+- `CLAUDE_CODE_SPAWN_BACKEND=tmux` 환경에서도 동작하도록 tmux pane TTY fallback을 사용합니다.
+- pane 선택이 필요한 경우 아래 환경변수를 지정할 수 있습니다.
+  - `CLAUDE_SPINNER_TMUX_TARGET` (예: `%12`, `mysession:1.2`)
+  - `CLAUDE_SPINNER_TTY` (직접 TTY 경로 강제 지정, 예: `/dev/pts/7`)
+
+## hook 디버깅
+
+- `config.json`에서 `"debug": true` 또는 환경변수 `CLAUDE_SPINNER_DEBUG=1`을 주면 훅/데몬 로그가 남습니다.
+- 로그 파일: `~/.claude/claude-code-spinner/debug.log`
