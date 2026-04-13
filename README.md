@@ -1,5 +1,9 @@
 # Claude Code Spinner
 
+> [!WARNING]
+> **작업 중 (Work in Progress)**
+> 현재 렌더링 이슈를 수정 중입니다. 일부 환경에서 스피너가 올바르게 표시되지 않을 수 있습니다.
+
 Claude Code 작업 중 터미널에 레트로 ASCII 스피너를 렌더링합니다.
 
 `/dev/tty`(Unix) / `CON`(Windows)에 직접 ANSI escape sequence를 쓰는 방식이므로 Claude Code의 Ink 렌더링 파이프라인과 독립적으로 동작합니다. Ink가 자체 영역을 다시 그릴 때 해당 영역은 자연스럽게 덮어씌워지므로 간섭이 발생하지 않습니다.
