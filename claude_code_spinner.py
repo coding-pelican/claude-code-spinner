@@ -293,6 +293,7 @@ class _Win32ConOut:
         import ctypes
         self._ctypes = ctypes
         k32 = ctypes.windll.kernel32
+        k32.CreateFileW.restype = ctypes.c_void_p
         handle = k32.CreateFileW(
             name,
             self.GENERIC_READ | self.GENERIC_WRITE,
@@ -402,6 +403,7 @@ def query_terminal_size_win32():
         OPEN_EXISTING     = 3
         INVALID_HANDLE    = ctypes.c_void_p(-1).value
 
+        kernel32.CreateFileW.restype = ctypes.c_void_p
         handle = kernel32.CreateFileW(
             "CONOUT$", GENERIC_READ, FILE_SHARE_RW,
             None, OPEN_EXISTING, 0, None,
@@ -687,30 +689,165 @@ def compute_available_space(cfg, term_rows, term_cols):
 # ============================================================
 
 def render_frame(tty, frame, row, col, color=None):
-    # No cursor save/restore: \033[s/\033[u from a background process corrupts
-    # the cursor position that Ink (Claude Code's renderer) is tracking, causing
-    # immediate Ink redraws that overwrite the overlay.  Absolute positioning only;
-    # Ink uses absolute positioning too, so our residual cursor position is irrelevant.
-    buf = []
+    # \033[s / \033[u: save and restore cursor around the overlay write so the
+    # foreground renderer (Claude Code / Ink) can continue from where it left off.
+    # This requires sharing the same console (ensured on Windows by the
+    # FreeConsole + AttachConsole dance in run_overlay).
+    buf = ["\033[s"]
     c_on = f"\033[{color}m" if color else ""
     c_off = "\033[0m" if color else ""
     for i, line in enumerate(frame):
         buf.append(f"\033[{row + i};{col}H{c_on}{line}{c_off}")
+    buf.append("\033[u")
     tty.write("".join(buf))
     tty.flush()
 
 
 def clear_area(tty, h, w, row, col):
-    buf = []
+    buf = ["\033[s"]
     blank = " " * (w + 2)
     for i in range(h):
         buf.append(f"\033[{row + i};{col}H{blank}")
+    buf.append("\033[u")
     tty.write("".join(buf))
     tty.flush()
 
 
+def _win_attach_parent_console(cfg, session_id):
+    """FreeConsole() then find a console-owning process to attach to.
+
+    Strategy (in order):
+    1. Walk the parent chain (daemon → hook → node → bash → ...).
+       The hook may have already exited, so the chain can be short.
+    2. If the chain is exhausted without success, search the full process
+       list for well-known interactive shell/terminal executables and try
+       each one.  This handles the case where the hook subprocess has exited
+       before the snapshot is taken, breaking the ancestor walk.
+
+    Mirrors the core pattern from process_b.py:
+        kernel32.FreeConsole()
+        kernel32.AttachConsole(pid_that_owns_console)
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+
+        k32.FreeConsole()
+
+        # Snapshot all running processes → {pid: ppid}, {pid: exe_name}
+        TH32CS_SNAPPROCESS = 0x00000002
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        inv = ctypes.c_void_p(-1).value
+        if snap == inv or snap is None:
+            debug_log(cfg, "attach", session=session_id, error="snapshot_failed")
+            return False
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize",              ctypes.c_ulong),
+                ("cntUsage",            ctypes.c_ulong),
+                ("th32ProcessID",       ctypes.c_ulong),
+                ("th32DefaultHeapID",   ctypes.c_size_t),
+                ("th32ModuleID",        ctypes.c_ulong),
+                ("cntThreads",          ctypes.c_ulong),
+                ("th32ParentProcessID", ctypes.c_ulong),
+                ("pcPriClassBase",      ctypes.c_long),
+                ("dwFlags",             ctypes.c_ulong),
+                ("szExeFile",           ctypes.c_wchar * 260),
+            ]
+
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        parent_of = {}
+        name_of   = {}
+        if k32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                parent_of[entry.th32ProcessID] = entry.th32ParentProcessID
+                name_of[entry.th32ProcessID]   = entry.szExeFile
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+        k32.CloseHandle(ctypes.c_void_p(snap))
+
+        seen = set()
+
+        # --- Pass 0: try PIDs passed from the hook via env var ---
+        # start_overlay_daemon() records hook_pid and claude_pid BEFORE the hook
+        # exits, so we can try them even though hook is gone from the process list.
+        pids_env = os.environ.get("CLAUDE_SPINNER_ATTACH_PIDS", "")
+        if pids_env:
+            for epid_str in pids_env.split(","):
+                try:
+                    epid = int(epid_str.strip())
+                except ValueError:
+                    continue
+                if not epid or epid in seen:
+                    continue
+                seen.add(epid)
+                ok = bool(k32.AttachConsole(epid))
+                debug_log(cfg, "attach_try_env", session=session_id,
+                          pid=epid, exe=name_of.get(epid, "?"), ok=ok)
+                if ok:
+                    return True
+
+        # --- Pass 1: walk ancestor chain from daemon's recorded parent ---
+        # hook may already be gone; chain truncates after first missing pid.
+        pid = os.getpid()
+        while True:
+            ppid = parent_of.get(pid, 0)
+            if not ppid or ppid == pid or ppid in seen:
+                break
+            seen.add(ppid)
+            ok = bool(k32.AttachConsole(ppid))
+            debug_log(cfg, "attach_try", session=session_id,
+                      pid=ppid, exe=name_of.get(ppid, "?"), ok=ok)
+            if ok:
+                return True
+            pid = ppid
+
+        # --- Pass 2: fallback — search for known console/shell hosts ---
+        CONSOLE_HOSTS = {
+            "bash.exe", "sh.exe", "zsh.exe",
+            "mintty.exe",
+            "powershell.exe", "pwsh.exe",
+            "cmd.exe",
+            "conhost.exe",
+        }
+        for cpid, exe in name_of.items():
+            if exe.lower() in CONSOLE_HOSTS and cpid not in seen:
+                seen.add(cpid)
+                ok = bool(k32.AttachConsole(cpid))
+                debug_log(cfg, "attach_try_host", session=session_id,
+                          pid=cpid, exe=exe, ok=ok)
+                if ok:
+                    return True
+
+        return False
+    except Exception as exc:
+        debug_log(cfg, "attach_error", session=session_id, error=str(exc)[:120])
+        return False
+
+
 def run_overlay(session_id, cfg):
+    # On Windows: the daemon inherits a console from the hook subprocess, but
+    # that console is a background/invisible console created by Claude Code
+    # (node.js/Electron) — NOT the visible terminal.  Opening CONOUT$ on the
+    # inherited console succeeds mechanically but writes go to an invisible
+    # buffer.  We MUST FreeConsole + AttachConsole to the shell's visible
+    # console (bash.exe, conhost.exe, etc.) before opening CONOUT$.
+    # This mirrors process_b.py: FreeConsole() + AttachConsole(process_a_pid).
+    if sys.platform == "win32":
+        ok = _win_attach_parent_console(cfg, session_id)
+        if not ok:
+            debug_log(cfg, "overlay", session=session_id,
+                      status="attach_failed_no_console")
     tty, tty_path, tty_source = open_tty_write()
+    if tty is None:
+        debug_log(cfg, "overlay", session=session_id, status="no_tty")
+        sys.exit(1)
+
     if tty is None:
         debug_log(cfg, "overlay", session=session_id, status="no_tty")
         sys.exit(1)
@@ -810,15 +947,17 @@ def start_overlay_daemon(session_id, cfg):
     python = sys.executable
     pid_path = get_pid_path(session_id)
     cmd = [python, script, "overlay", "--session-id", session_id]
+
     env = os.environ.copy()
 
     if sys.platform == "win32":
-        # Do NOT use CREATE_NO_WINDOW: that flag can set the child's console
-        # handle to NULL, causing CONOUT$/CON writes to go nowhere even when
-        # VT processing is later enabled.  Redirecting stdio to DEVNULL is
-        # sufficient to suppress visible output; Windows Terminal (ConPTY)
-        # does not flash an extra window for child processes that inherit the
-        # parent console.
+        # Pass ancestor PIDs captured NOW (while hook is alive and chain is intact).
+        # The daemon uses these to AttachConsole after FreeConsole, because by the
+        # time the daemon walks its own parent chain, the hook subprocess has
+        # already exited and the chain is broken.
+        # os.getpid()  = hook subprocess PID
+        # os.getppid() = Claude Code PID (node.exe / Electron)
+        env["CLAUDE_SPINNER_ATTACH_PIDS"] = f"{os.getpid()},{os.getppid()}"
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
