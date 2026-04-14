@@ -635,6 +635,10 @@ def get_pid_path(session_id):
     return get_config_dir() / f"{session_id}.overlay.pid"
 
 
+def get_stop_path(session_id):
+    return get_config_dir() / f"{session_id}.overlay.stop"
+
+
 def read_stdin_json():
     try:
         raw = sys.stdin.read()
@@ -688,14 +692,25 @@ def compute_available_space(cfg, term_rows, term_cols):
 # Overlay Daemon
 # ============================================================
 
-def render_frame(tty, frame, row, col, color=None):
+def render_frame(tty, frame, row, col, color=None, drift_rows=2):
     # \033[s / \033[u: save and restore cursor around the overlay write so the
     # foreground renderer (Claude Code / Ink) can continue from where it left off.
     # This requires sharing the same console (ensured on Windows by the
     # FreeConsole + AttachConsole dance in run_overlay).
+    #
+    # drift_rows: number of extra blank rows written immediately BELOW the
+    # spinner after each frame.  When the terminal scrolls, the previous
+    # frame shifts down by one row and becomes a "ghost".  Blanking those
+    # rows on every render erases scroll-drift artifacts without needing a
+    # separate scroll-region VT state change (which interferes with Ink).
     buf = ["\033[s"]
     c_on = f"\033[{color}m" if color else ""
     c_off = "\033[0m" if color else ""
+    # Erase drift zone below spinner
+    blank = " " * (max(len(line) for line in frame) + 2)
+    for i in range(drift_rows):
+        buf.append(f"\033[{row + len(frame) + i};{col}H{blank}")
+    # Draw spinner frame
     for i, line in enumerate(frame):
         buf.append(f"\033[{row + i};{col}H{c_on}{line}{c_off}")
     buf.append("\033[u")
@@ -807,7 +822,12 @@ def _win_attach_parent_console(cfg, session_id):
                 return True
             pid = ppid
 
-        # --- Pass 2: fallback — search for known console/shell hosts ---
+        # --- Pass 2: search known shell/console hosts, ANCESTORS first ---
+        # The correct bash is the one that is a process-tree ancestor of this
+        # daemon (it is the shell the user typed 'claude' in).  Subshells
+        # spawned by Claude Code for tool execution are DESCENDANTS, not
+        # ancestors.  Build the daemon's full ancestor set from the snapshot
+        # and try ancestor candidates before non-ancestor ones.
         CONSOLE_HOSTS = {
             "bash.exe", "sh.exe", "zsh.exe",
             "mintty.exe",
@@ -815,14 +835,29 @@ def _win_attach_parent_console(cfg, session_id):
             "cmd.exe",
             "conhost.exe",
         }
-        for cpid, exe in name_of.items():
-            if exe.lower() in CONSOLE_HOSTS and cpid not in seen:
-                seen.add(cpid)
-                ok = bool(k32.AttachConsole(cpid))
-                debug_log(cfg, "attach_try_host", session=session_id,
-                          pid=cpid, exe=exe, ok=ok)
-                if ok:
-                    return True
+        daemon_ancestors: set = set()
+        _pid = os.getpid()
+        while True:
+            _ppid = parent_of.get(_pid, 0)
+            if not _ppid or _ppid in daemon_ancestors:
+                break
+            daemon_ancestors.add(_ppid)
+            _pid = _ppid
+
+        # Sort: ancestors first (key=False sorts before True)
+        candidates = sorted(
+            ((cpid, exe) for cpid, exe in name_of.items()
+             if exe.lower() in CONSOLE_HOSTS and cpid not in seen),
+            key=lambda ce: ce[0] not in daemon_ancestors,
+        )
+        for cpid, exe in candidates:
+            seen.add(cpid)
+            is_ancestor = cpid in daemon_ancestors
+            ok = bool(k32.AttachConsole(cpid))
+            debug_log(cfg, "attach_try_host", session=session_id,
+                      pid=cpid, exe=exe, ancestor=is_ancestor, ok=ok)
+            if ok:
+                return True
 
         return False
     except Exception as exc:
@@ -844,10 +879,6 @@ def run_overlay(session_id, cfg):
             debug_log(cfg, "overlay", session=session_id,
                       status="attach_failed_no_console")
     tty, tty_path, tty_source = open_tty_write()
-    if tty is None:
-        debug_log(cfg, "overlay", session=session_id, status="no_tty")
-        sys.exit(1)
-
     if tty is None:
         debug_log(cfg, "overlay", session=session_id, status="no_tty")
         sys.exit(1)
@@ -879,10 +910,25 @@ def run_overlay(session_id, cfg):
     redraw_hz = max(1, cfg.get("redraw_hz", 20))
     redraw_interval = 1.0 / redraw_hz
 
+    stop_path = get_stop_path(session_id)
+    # Remove any stale stop file left from a previous crashed session
+    try:
+        stop_path.unlink()
+    except Exception:
+        pass
+
     last_size = (term_rows, term_cols)
     poll_counter = 0
+    # Resize check every ~2 s; stop-file check every ~100 ms (every 10 frames at 100 hz)
+    stop_check_frames = max(1, int(0.1 / max(redraw_interval, 0.001)))
+
+    _cleanup_done = False
 
     def cleanup(signum=None, _frame=None):
+        nonlocal _cleanup_done
+        if _cleanup_done:
+            sys.exit(0)
+        _cleanup_done = True
         try:
             clear_area(tty, sp["h"], sp["w"], row, col)
         except Exception:
@@ -924,8 +970,19 @@ def run_overlay(session_id, cfg):
                           pos=f"{row},{col}", frame0=repr(frame_data[0][:20]))
             time.sleep(redraw_interval)
 
-            # Poll resize on platforms without SIGWINCH (~every 2 seconds)
             poll_counter += 1
+
+            # Stop-file check: stop_overlay_daemon() writes this before force-killing
+            # so the daemon has a chance to clear the screen before termination.
+            if poll_counter % stop_check_frames == 0:
+                if stop_path.exists():
+                    try:
+                        stop_path.unlink()
+                    except Exception:
+                        pass
+                    cleanup()
+
+            # Poll resize on platforms without SIGWINCH (~every 2 seconds)
             if poll_counter >= int(2.0 / max(redraw_interval, 0.01)):
                 poll_counter = 0
                 new_size = get_terminal_size(tty_path)
@@ -951,13 +1008,42 @@ def start_overlay_daemon(session_id, cfg):
     env = os.environ.copy()
 
     if sys.platform == "win32":
-        # Pass ancestor PIDs captured NOW (while hook is alive and chain is intact).
-        # The daemon uses these to AttachConsole after FreeConsole, because by the
-        # time the daemon walks its own parent chain, the hook subprocess has
-        # already exited and the chain is broken.
-        # os.getpid()  = hook subprocess PID
-        # os.getppid() = Claude Code PID (node.exe / Electron)
-        env["CLAUDE_SPINNER_ATTACH_PIDS"] = f"{os.getpid()},{os.getppid()}"
+        # Capture the FULL ancestor chain while the hook is alive.
+        # Walking up from the hook reaches: hook → Claude Code → bash → ...
+        # Storing every ancestor PID lets the daemon find the terminal bash even
+        # after the hook and Claude Code PIDs have exited or lack a console.
+        try:
+            import ctypes as _ct
+            _k32 = _ct.windll.kernel32
+            _k32.CreateToolhelp32Snapshot.restype = _ct.c_void_p
+            _snap = _k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            class _PE32W(_ct.Structure):
+                _fields_ = [("dwSize", _ct.c_ulong), ("cntUsage", _ct.c_ulong),
+                             ("th32ProcessID", _ct.c_ulong),
+                             ("th32DefaultHeapID", _ct.c_size_t),
+                             ("th32ModuleID", _ct.c_ulong),
+                             ("cntThreads", _ct.c_ulong),
+                             ("th32ParentProcessID", _ct.c_ulong),
+                             ("pcPriClassBase", _ct.c_long),
+                             ("dwFlags", _ct.c_ulong),
+                             ("szExeFile", _ct.c_wchar * 260)]
+            _entry = _PE32W(); _entry.dwSize = _ct.sizeof(_PE32W)
+            _par = {}
+            if _k32.Process32FirstW(_snap, _ct.byref(_entry)):
+                while True:
+                    _par[_entry.th32ProcessID] = _entry.th32ParentProcessID
+                    if not _k32.Process32NextW(_snap, _ct.byref(_entry)):
+                        break
+            _k32.CloseHandle(_ct.c_void_p(_snap))
+            _pids, _pid, _seen = [], os.getpid(), {os.getpid()}
+            while True:
+                _ppid = _par.get(_pid, 0)
+                if not _ppid or _ppid in _seen:
+                    break
+                _seen.add(_ppid); _pids.append(_ppid); _pid = _ppid
+            env["CLAUDE_SPINNER_ATTACH_PIDS"] = ",".join(str(p) for p in _pids)
+        except Exception:
+            env["CLAUDE_SPINNER_ATTACH_PIDS"] = f"{os.getpid()},{os.getppid()}"
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -984,6 +1070,16 @@ def stop_overlay_daemon(session_id):
     try:
         pid = int(pid_path.read_text(encoding="utf-8").strip())
         if sys.platform == "win32":
+            # Write a stop file so the daemon can clear the screen (scroll region
+            # reset + clear_area) before we force-kill it with taskkill /F.
+            # The daemon polls for this file every ~100 ms; we wait 400 ms to
+            # give it enough time to clean up, then force-terminate.
+            stop_path = get_stop_path(session_id)
+            try:
+                stop_path.write_text("stop", encoding="utf-8")
+            except Exception:
+                pass
+            time.sleep(0.4)
             subprocess.run(["taskkill", "/F", "/PID", str(pid)],
                            capture_output=True, timeout=5)
         else:
