@@ -119,7 +119,7 @@ def main():
             "debug": False,
             "statusline": {
                 "enabled": False,
-                "spinner": "variation_2",
+                "spinner": "variation_3",
                 "label": "CRT",
                 "show_model": True,
                 "show_git": True,
